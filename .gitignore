@@ -104,3 +104,11 @@ logs/
 *.tmp
 *.swp
 *~
+
+
+# ==========================
+# CI / scripts
+# ==========================
+
+# Output of scripts/render.sh
+rendered/

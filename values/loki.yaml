@@ -1,0 +1,71 @@
+# Overrides for the upstream Loki chart (grafana-community/helm-charts).
+# Defaults: https://github.com/grafana-community/helm-charts/blob/main/charts/loki/values.yaml
+#
+# One Loki process (monolithic mode) storing chunks and index on a PVC. That
+# is the right size for a single-node cluster; switch to SimpleScalable with
+# object storage when logs outgrow one disk.
+deploymentMode: Monolithic
+
+loki:
+  # Single tenant: no X-Scope-OrgID header needed from Alloy or Grafana.
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2024-04-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: loki_index_
+          period: 24h
+  limits_config:
+    retention_period: 360h # 15 days
+  compactor:
+    retention_enabled: true
+    delete_request_store: filesystem
+
+singleBinary:
+  replicas: 1
+  persistence:
+    enabled: true
+    size: 10Gi
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
+
+# Components of the other deployment modes.
+backend:
+  replicas: 0
+read:
+  replicas: 0
+write:
+  replicas: 0
+
+# Grafana and Alloy talk to the Loki service directly; the nginx gateway only
+# adds value with auth or multiple components behind it.
+gateway:
+  enabled: false
+
+# memcached caches are worth it at scale, not on a laptop.
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+
+# Canary and helm test pods are for validating Loki itself; CI does its own
+# end-to-end check (scripts/smoke-test.sh).
+lokiCanary:
+  enabled: false
+test:
+  enabled: false
+
+monitoring:
+  serviceMonitor:
+    enabled: true
