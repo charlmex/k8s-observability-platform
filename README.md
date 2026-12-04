@@ -1,59 +1,50 @@
 # Kubernetes Observability Platform
 
-A GitOps-managed Kubernetes observability platform deploying metrics, dashboards, and centralized logging using **Prometheus**, **Grafana**, **Loki**, **Helm**, and **ArgoCD**.
+[![validate](https://github.com/charlmex/k8s-observability-platform/actions/workflows/validate.yaml/badge.svg)](https://github.com/charlmex/k8s-observability-platform/actions/workflows/validate.yaml)
 
-This project demonstrates a production-oriented approach to Kubernetes observability by automating the deployment of monitoring and logging components on a local Kubernetes cluster using **kind** and managing application delivery through GitOps workflows.
+A GitOps-managed Kubernetes observability platform deploying metrics, alerting, dashboards and centralized logging using **Prometheus**, **Grafana**, **Loki**, **Grafana Alloy**, **Helm** and **ArgoCD**.
+
+Everything runs on a local **kind** cluster and is delivered by ArgoCD from this repository. Every change is deployed to a fresh cluster in CI and checked end to end before it can be merged.
 
 The platform provides:
 
-* Kubernetes cluster bootstrap automation
-* GitOps-based application deployment
-* Metrics collection and visualization
-* Centralized log aggregation
-* Helm-based configuration management
-* Custom resource tuning and persistence configuration
+* One-command local cluster bootstrap
+* GitOps delivery with an ArgoCD app of apps
+* Metrics collection, alert rules and dashboards provisioned from git
+* Centralized log aggregation, wired into Grafana with no manual steps
+* Upstream Helm charts at pinned versions, configured only through values files
+* No credentials committed to git
+* CI that renders, validates, deploys and smoke-tests the whole stack
 
 ---
 
 # Architecture Overview
 
-The platform consists of the following components:
-
 ```
-k8s-observability-platform
-
 Kubernetes Cluster (kind)
 │
 ├── ArgoCD
-│   └── GitOps Application Management
+│   └── observability (app of apps, syncs apps/)
 │
-├── kube-prometheus-stack
-│   │
-│   ├── Prometheus
-│   │   └── Metrics collection
-│   │
-│   ├── AlertManager
-│   │   └── Alert management
-│   │
-│   ├── Grafana
-│   │   └── Dashboards and visualization
-│   │
-│   └── Kubernetes exporters
-│       └── Cluster metrics
+├── kube-prometheus-stack            wave 0
+│   ├── Prometheus Operator
+│   ├── Prometheus                   metrics + alert evaluation
+│   ├── Alertmanager                 alert routing
+│   ├── Grafana                      dashboards, Prometheus + Loki datasources
+│   └── kube-state-metrics, node-exporter
 │
-├── Loki Stack
-│   │
-│   ├── Loki
-│   │   └── Log aggregation backend
-│   │
-│   └── Promtail
-│       └── Kubernetes log collection
+├── Loki                             wave 1
+│   └── Monolithic mode, filesystem storage on a PVC, 15 day retention
 │
-└── Custom Helm Configuration
-    ├── Resource tuning
-    ├── Persistence settings
-    └── Retention configuration
+├── Grafana Alloy                    wave 1
+│   └── Tails every pod's logs via the Kubernetes API and pushes to Loki
+│
+└── monitoring-config                wave 1
+    ├── PrometheusRule               alerts for the logging pipeline and workloads
+    └── Dashboard ConfigMap          "Observability platform overview"
 ```
+
+Wave 1 waits for wave 0 to be healthy, because Loki's and Alloy's ServiceMonitors and the PrometheusRule need the CRDs that kube-prometheus-stack installs. ArgoCD does not wait on child Applications by default; `bootstrap/argocd/argocd-cm.yaml` restores that.
 
 ---
 
@@ -62,298 +53,153 @@ Kubernetes Cluster (kind)
 ```
 k8s-observability-platform
 │
-├── setup-k8s.sh
-│   └── Kubernetes environment bootstrap script
+├── bootstrap
+│   ├── kind-config.yaml             single-node cluster, node image pinned by digest
+│   ├── argocd/                      pinned ArgoCD install (kustomize)
+│   └── root-app.yaml                app of apps, tracks main
 │
-├── kind-config.yaml
-│   └── Local Kubernetes cluster configuration
+├── apps                             one ArgoCD Application per component
+│   ├── kube-prometheus-stack.yaml
+│   ├── loki.yaml
+│   ├── alloy.yaml
+│   └── monitoring-config.yaml
 │
-├── monitoring-stack
+├── values                           the only chart configuration in the repo
+│   ├── kube-prometheus-stack.yaml
+│   ├── loki.yaml
+│   └── alloy.yaml
 │
-│   ├── argocd-apps
-│   │   ├── kube-prometheus-stack-application.yaml
-│   │   └── loki-stack-application.yaml
-│   │
-│   ├── kube-prometheus-stack
-│   │   ├── Chart.yaml
-│   │   ├── values.yaml
-│   │   └── custom-values.yaml
-│   │
-│   └── loki-stack
-│       ├── Chart.yaml
-│       ├── values.yaml
-│       └── custom-values.yaml
+├── manifests                        resources this repo owns (kustomize)
+│   ├── prometheusrule-observability.yaml
+│   ├── dashboards/observability-overview.json
+│   └── kustomization.yaml
 │
-└── README.md
+├── scripts
+│   ├── kind-up.sh                   create cluster, install ArgoCD, sync
+│   ├── wait-for-apps.sh             wait for every app to be Synced + Healthy
+│   ├── smoke-test.sh                end-to-end checks
+│   ├── render.sh                    render every app the way ArgoCD would
+│   └── validate.sh                  kubeconform, promtool, dashboard checks
+│
+└── .github/workflows/validate.yaml
 ```
 
 ---
 
 # Platform Components
 
-## GitOps Deployment
+## Upstream charts, pinned
 
-### ArgoCD
+| Component | Chart | Version |
+| --- | --- | --- |
+| kube-prometheus-stack | `prometheus-community/kube-prometheus-stack` | 94.5.0 |
+| Loki | `grafana-community/loki` | 21.6.5 |
+| Grafana Alloy | `grafana/alloy` | 1.16.0 |
+| ArgoCD | `argoproj/argo-cd` install manifest | v3.6.4 |
 
-ArgoCD manages Kubernetes application deployment using GitOps principles.
+Each Application uses ArgoCD multi-source: the chart comes from its upstream Helm repository at a pinned version, and the values file comes from this repo (`$values/values/<app>.yaml`). Upgrading is a one-line version bump that CI deploys and tests. Nothing upstream is vendored.
 
-The desired cluster state is stored in Git and automatically synchronized with Kubernetes.
+## Metrics and alerting
 
-Capabilities:
+kube-prometheus-stack runs Prometheus, Alertmanager and Grafana. Prometheus picks up ServiceMonitors and PrometheusRules from every app, not only its own release, so Loki and Alloy are scraped and the rules in `manifests/` are loaded without extra labels.
 
-* Declarative application deployment
-* Automated synchronization
-* Configuration drift detection
-* Kubernetes resource reconciliation
+Custom alerts (`manifests/prometheusrule-observability.yaml`):
 
-Application definitions:
+| Alert | Why |
+| --- | --- |
+| `LokiDown`, `AlloyDown` | If the logging pipeline stops, logs are lost silently. Nothing in the default rule set notices. |
+| `LokiRequestErrors` | More than 5% of requests to a Loki route return 5xx. |
+| `PodRestartingOften` | More than 3 restarts in 15 minutes, with a pointer to the pod's logs in Loki. |
+| `ContainerNearMemoryLimit` | Working set above 90% of the memory limit for 10 minutes, before the OOM kill. |
 
-```
-monitoring-stack/argocd-apps/
-```
+Control-plane scraping (controller manager, scheduler, etcd, kube-proxy) is disabled because on kind those components bind to 127.0.0.1 and their targets would show as permanently down.
 
-Configured applications:
+## Logging
 
-* kube-prometheus-stack
-* Loki stack
+**Loki** runs as one process (monolithic mode) storing chunks and index on a 10Gi PVC, with 15 day retention enforced by the compactor. That fits a single-node cluster; the next step at scale is SimpleScalable mode with object storage.
 
----
+**Grafana Alloy** replaces Promtail, which has reached end of life. One replica discovers pods and tails their logs through the Kubernetes API (`loki.source.kubernetes`), so it needs no hostPath mounts or privileged access. Logs carry `namespace`, `pod`, `container`, `app` and `node` labels.
 
-# Monitoring Stack
+The old `loki-stack` chart is deprecated; the Loki chart now lives in `grafana-community/helm-charts`.
 
-## Prometheus and Grafana
+## Dashboards
 
-The monitoring platform uses the **kube-prometheus-stack** Helm chart.
+Grafana is provisioned with a Loki datasource (`uid: loki`) next to Prometheus (`uid: prometheus`), and the chart's sidecar loads every ConfigMap labelled `grafana_dashboard: "1"`.
 
-Components:
+`manifests/dashboards/observability-overview.json` shows cluster health from Prometheus beside logs from Loki: pods not ready, restarts, firing alerts, log ingestion rate, log volume and error lines by namespace and app, CPU and memory, and a filterable log panel. To add a dashboard, export it from Grafana as JSON, drop it in `manifests/dashboards/` and add it to `manifests/kustomization.yaml`.
 
-* Prometheus
-* Grafana
-* AlertManager
-* Kubernetes exporters
+## Secrets
 
-Capabilities:
-
-* Kubernetes resource monitoring
-* Node and workload metrics
-* Cluster health visibility
-* Dashboard visualization
-* Alerting foundation
-
-Configuration:
-
-```
-monitoring-stack/kube-prometheus-stack/
-```
-
-Custom settings include:
-
-* Resource configuration
-* Persistence settings
-* Retention configuration
-
----
-
-# Logging Stack
-
-## Loki and Promtail
-
-The logging platform uses Loki for centralized Kubernetes log aggregation.
-
-Components:
-
-* Loki
-* Promtail
-* Grafana Loki datasource
-
-Capabilities:
-
-* Container log collection
-* Kubernetes workload troubleshooting
-* Centralized log querying
-* Integration with Grafana dashboards
-
-Configuration:
-
-```
-monitoring-stack/loki-stack/
-```
+No credentials are committed. `scripts/kind-up.sh` creates the `grafana-admin` Secret with a random password before ArgoCD syncs, and Grafana reads it through `admin.existingSecret`.
 
 ---
 
 # Prerequisites
 
-Before starting, install:
-
 * Docker
+* kind (v0.33 or newer)
 * kubectl
-* Helm
-* kind
+* openssl
 
-Verify installations:
-
-```bash
-docker --version
-
-kubectl version --client
-
-helm version
-
-kind version
-```
+Helm is only needed to run `scripts/validate.sh` locally; ArgoCD renders the charts in the cluster.
 
 ---
 
-# Kubernetes Cluster Setup
-
-The project includes a bootstrap script for creating a local Kubernetes environment.
-
-Make the script executable:
+# Quick Start
 
 ```bash
-chmod +x setup-k8s.sh
+scripts/kind-up.sh          # create the cluster, install ArgoCD, sync main
+scripts/wait-for-apps.sh    # wait until every app is Synced and Healthy
+scripts/smoke-test.sh       # optional: the same end-to-end checks CI runs
 ```
 
-Run:
+To deploy a branch or commit instead of main:
 
 ```bash
-./setup-k8s.sh
+REVISION=my-branch scripts/kind-up.sh
 ```
 
-The script performs:
-
-* kubectl installation
-* kind installation
-* Kubernetes cluster creation
-* Helm installation
-* ArgoCD installation
+Tear down with `kind delete cluster --name observability`.
 
 ---
 
-# Deploy Applications
+# Access
 
-After the cluster is created, deploy the ArgoCD applications:
+**Grafana**
 
 ```bash
-kubectl apply \
--f monitoring-stack/argocd-apps/
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
+kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d
 ```
 
-ArgoCD will synchronize the configured Helm applications and deploy:
+Open http://localhost:3000, user `admin`. The "Observability platform overview" dashboard and the Loki datasource are already there.
 
-* Prometheus monitoring stack
-* Grafana dashboards
-* Loki logging stack
+**Prometheus**
+
+```bash
+kubectl -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090
+```
+
+**ArgoCD**
+
+```bash
+kubectl -n argocd port-forward svc/argocd-server 8080:443
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d
+```
+
+Open https://localhost:8080, user `admin`.
 
 ---
 
-# Access ArgoCD
+# Continuous Integration
 
-Forward the ArgoCD server:
+`.github/workflows/validate.yaml` runs on every push and pull request:
 
-```bash
-kubectl port-forward \
-svc/argocd-server \
--n argocd 8081:443
-```
-
-Access:
-
-```
-https://localhost:8081
-```
-
-Retrieve the initial password:
-
-```bash
-kubectl -n argocd get secret argocd-initial-admin-secret \
--o jsonpath="{.data.password}" | base64 -d
-```
-
-Login:
-
-```
-Username:
-admin
-```
-
----
-
-# Access Grafana
-
-Forward Grafana:
-
-```bash
-kubectl port-forward \
-svc/kube-prometheus-stack-grafana \
--n monitoring 3000:80
-```
-
-Access:
-
-```
-http://localhost:3000
-```
-
-Default credentials:
-
-```
-Username:
-admin
-
-Password:
-prom-operator
-```
-
-> Change default credentials for production deployments.
-
----
-
-# Access Prometheus
-
-Forward Prometheus:
-
-```bash
-kubectl port-forward \
-svc/kube-prometheus-stack-prometheus \
--n monitoring 9090:9090
-```
-
-Access:
-
-```
-http://localhost:9090
-```
-
----
-
-# Configure Loki Datasource in Grafana
-
-After Grafana is available:
-
-1. Login to Grafana
-2. Navigate to:
-
-```
-Configuration
-→ Data Sources
-→ Add Data Source
-→ Loki
-```
-
-Configure Loki URL:
-
-```
-http://loki-stack:3100
-```
-
-Select:
-
-```
-Save & Test
-```
-
-Grafana can now query Kubernetes logs through Loki.
+1. **Static checks** (`scripts/validate.sh`): renders every Application exactly as ArgoCD would (upstream chart at the pinned version plus the values file), validates all output against Kubernetes and CRD schemas with kubeconform, checks the alert rules with `promtool`, and verifies dashboards only reference provisioned datasources.
+2. **End to end**: creates a kind cluster, installs ArgoCD, syncs `apps/` at the commit under test, waits for every Application to be Synced and Healthy, then runs `scripts/smoke-test.sh`, which checks that:
+   * Prometheus loaded the custom alert rules and is scraping Loki and Alloy
+   * pod logs are flowing through Alloy into Loki and can be queried
+   * Grafana has the provisioned dashboard and its Loki datasource is healthy
 
 ---
 
@@ -364,41 +210,34 @@ Grafana can now query Kubernetes logs through Loki.
 | Container Platform | Kubernetes |
 | Local Cluster      | kind       |
 | GitOps             | ArgoCD     |
-| Package Management | Helm       |
-| Metrics Collection | Prometheus |
+| Package Management | Helm, Kustomize |
+| Metrics            | Prometheus, Alertmanager |
 | Visualization      | Grafana    |
-| Logging            | Loki       |
+| Logging            | Loki, Grafana Alloy |
+| CI                 | GitHub Actions, kubeconform, promtool |
 | Automation         | Bash       |
-| Configuration      | YAML       |
 
 ---
 
 # Engineering Concepts Demonstrated
 
-This project demonstrates practical Kubernetes platform engineering concepts:
-
-* Kubernetes cluster automation
-* GitOps-based deployment workflows
-* Helm application management
-* Observability architecture
-* Metrics and logging integration
-* Infrastructure automation
-* Declarative configuration management
+* GitOps delivery with an app of apps and ordered sync waves
+* Consuming upstream Helm charts at pinned versions instead of vendoring them
+* Observability of the observability stack (alerts on the logging pipeline itself)
+* Dashboards and datasources as code
+* Keeping secrets out of git
+* Testing infrastructure changes on an ephemeral cluster before merge
 
 ---
 
 # Future Improvements
 
-Potential enhancements:
-
-* Add AlertManager notification routing
-* Add custom PrometheusRule examples
-* Add Grafana dashboard provisioning
-* Add GitHub Actions validation workflow
-* Add Helm dependency automation
-* Add Kubernetes security scanning
-* Add multi-cluster ArgoCD ApplicationSets
-* Add production ingress configuration
+* Alertmanager notification routing (Slack or email) with the receiver secret kept out of git
+* Loki in SimpleScalable mode with object storage (MinIO or S3)
+* Grafana Alloy as a DaemonSet with clustering for multi-node clusters
+* Tracing with Grafana Tempo and OpenTelemetry
+* Renovate to open version-bump PRs for the pinned charts
+* Ingress for Grafana and Prometheus instead of port-forwarding
 
 ---
 
@@ -411,4 +250,3 @@ Platform Engineering / DevOps portfolio project focused on:
 * Cloud-native observability
 * Infrastructure automation
 * Secure platform engineering practices
-
