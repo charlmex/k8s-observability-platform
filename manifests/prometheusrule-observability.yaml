@@ -1,0 +1,69 @@
+# Alerts owned by this repo, on top of the defaults kube-prometheus-stack ships.
+# Picked up by Prometheus because ruleSelectorNilUsesHelmValues is false.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: observability-platform
+  namespace: monitoring
+spec:
+  groups:
+    # The logging pipeline watching itself: if Loki or Alloy stop, logs are
+    # silently lost, and nothing else in the default rule set notices.
+    - name: logging-pipeline
+      rules:
+        - alert: LokiDown
+          expr: absent(up{namespace="monitoring", service="loki"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Loki is not being scraped successfully
+            description: >-
+              No healthy Loki target for 5 minutes. Logs pushed by Alloy are
+              being rejected or buffered. Check the loki-0 pod and its PVC.
+        - alert: AlloyDown
+          expr: absent(up{namespace="monitoring", service="alloy"} == 1)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Alloy is not being scraped successfully
+            description: >-
+              No healthy Alloy target for 5 minutes, so pod logs are not
+              being collected.
+        - alert: LokiRequestErrors
+          expr: |
+            sum by (route) (rate(loki_request_duration_seconds_count{namespace="monitoring", status_code=~"5.."}[5m]))
+              /
+            sum by (route) (rate(loki_request_duration_seconds_count{namespace="monitoring"}[5m]))
+              > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Loki route {{ $labels.route }} is failing {{ $value | humanizePercentage }} of requests"
+            description: More than 5% of requests to this Loki route returned 5xx for 10 minutes.
+
+    - name: workloads
+      rules:
+        - alert: PodRestartingOften
+          expr: increase(kube_pod_container_status_restarts_total[15m]) > 3
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) restarted {{ $value | humanize }} times in 15m"
+            description: >-
+              The container is crash looping or being OOM killed. Look at its
+              logs in Grafana (Explore, Loki, {namespace="{{ $labels.namespace }}", pod="{{ $labels.pod }}"}).
+        - alert: ContainerNearMemoryLimit
+          expr: |
+            max by (namespace, pod, container) (container_memory_working_set_bytes{container!="", container!="POD"})
+              /
+            max by (namespace, pod, container) (kube_pod_container_resource_limits{resource="memory"})
+              > 0.9
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} ({{ $labels.container }}) is at {{ $value | humanizePercentage }} of its memory limit"
+            description: The container will be OOM killed if usage keeps growing. Raise the limit or find the leak.

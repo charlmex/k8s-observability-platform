@@ -1,0 +1,42 @@
+# Loki in monolithic mode with filesystem storage. Loki-stack is deprecated and
+# the Loki chart now lives in grafana-community/helm-charts.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: loki
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io/background
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  sources:
+    # Upstream chart, pinned. Bump the version here, never vendor the chart.
+    - repoURL: https://grafana-community.github.io/helm-charts
+      chart: loki
+      targetRevision: 21.6.5
+      helm:
+        releaseName: loki
+        valueFiles:
+          - $values/values/loki.yaml
+    # This repo, used only to supply the values file above.
+    - repoURL: https://github.com/charlmex/k8s-observability-platform.git
+      targetRevision: main
+      ref: values
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

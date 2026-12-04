@@ -1,0 +1,18 @@
+# Everything in this directory is synced by apps/monitoring-config.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: monitoring
+resources:
+  - prometheusrule-observability.yaml
+# Grafana dashboards live as plain JSON in dashboards/ (export from the
+# Grafana UI and drop the file here). The chart's Grafana sidecar loads every
+# ConfigMap labelled grafana_dashboard: "1".
+configMapGenerator:
+  - name: dashboard-observability-overview
+    files:
+      - dashboards/observability-overview.json
+    options:
+      labels:
+        grafana_dashboard: "1"
+generatorOptions:
+  disableNameSuffixHash: true
