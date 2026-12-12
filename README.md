@@ -2,9 +2,11 @@
 
 [![validate](https://github.com/charlmex/k8s-observability-platform/actions/workflows/validate.yaml/badge.svg)](https://github.com/charlmex/k8s-observability-platform/actions/workflows/validate.yaml)
 
+**Metrics, logs, alerts and dashboards for a Kubernetes cluster, delivered by ArgoCD and tested on a throwaway cluster before every merge.**
+
 A GitOps-managed Kubernetes observability platform deploying metrics, alerting, dashboards and centralized logging using **Prometheus**, **Grafana**, **Loki**, **Grafana Alloy**, **Helm** and **ArgoCD**.
 
-Everything runs on a local **kind** cluster and is delivered by ArgoCD from this repository. Every change is deployed to a fresh cluster in CI and checked end to end before it can be merged.
+Everything runs on a local **kind** cluster and is delivered by ArgoCD from this repository. Three commands bring it up: see [Quick Start](#quick-start).
 
 The platform provides:
 
@@ -20,28 +22,23 @@ The platform provides:
 
 # Architecture Overview
 
-```
-Kubernetes Cluster (kind)
-│
-├── ArgoCD
-│   └── observability (app of apps, syncs apps/)
-│
-├── kube-prometheus-stack            wave 0
-│   ├── Prometheus Operator
-│   ├── Prometheus                   metrics + alert evaluation
-│   ├── Alertmanager                 alert routing
-│   ├── Grafana                      dashboards, Prometheus + Loki datasources
-│   └── kube-state-metrics, node-exporter
-│
-├── Loki                             wave 1
-│   └── Monolithic mode, filesystem storage on a PVC, 15 day retention
-│
-├── Grafana Alloy                    wave 1
-│   └── Tails every pod's logs via the Kubernetes API and pushes to Loki
-│
-└── monitoring-config                wave 1
-    ├── PrometheusRule               alerts for the logging pipeline and workloads
-    └── Dashboard ConfigMap          "Observability platform overview"
+```mermaid
+flowchart LR
+  repo[(This repo)] -->|root app, tracks main| argocd[ArgoCD]
+  argocd -->|wave 0| kps["kube-prometheus-stack<br/>Prometheus, Alertmanager, Grafana,<br/>kube-state-metrics, node-exporter"]
+  argocd -->|"wave 1, once wave 0 is Healthy"| w1
+
+  subgraph w1["Wave 1"]
+    direction TB
+    alloy["Grafana Alloy<br/>1 replica, no hostPath"]
+    loki["Loki<br/>monolithic, PVC, 15 day retention"]
+    cfg["monitoring-config<br/>alert rules + dashboard"]
+  end
+
+  pods([Every pod]) -->|logs via Kubernetes API| alloy
+  alloy -->|push| loki
+  cfg -->|rules and dashboard| kps
+  kps -.->|"Grafana queries logs,<br/>Prometheus scrapes Loki and Alloy"| loki
 ```
 
 Wave 1 waits for wave 0 to be healthy, because Loki's and Alloy's ServiceMonitors and the PrometheusRule need the CRDs that kube-prometheus-stack installs. ArgoCD does not wait on child Applications by default; `bootstrap/argocd/argocd-cm.yaml` restores that.
@@ -203,6 +200,15 @@ Open https://localhost:8080, user `admin`.
 
 ---
 
+# Related reading
+
+* [Kubernetes logging with Loki: from Promtail to Alloy](https://github.com/charlmex/platform-engineering-handbook/blob/main/docs/observability/kubernetes-logging-loki-promtail-to-alloy.md): why Alloy replaces Promtail here, and when a DaemonSet is the better choice
+* [ADR-0001: ArgoCD App-of-Apps](https://github.com/charlmex/platform-engineering-handbook/blob/main/docs/architecture/decisions/0001-argocd-app-of-apps.md): the delivery pattern used in `apps/`
+* [Grafana and LLMs](https://github.com/charlmex/platform-engineering-handbook/blob/main/docs/observability/grafana-and-llms.md): extending this Grafana with LLM features without leaking data
+* [k8s-platform-bootstrap](https://github.com/charlmex/k8s-platform-bootstrap): the same stack as one part of a full platform, with SSO, alert rules for the platform itself and multiple environments
+
+---
+
 # Technologies Used
 
 | Category           | Technology |
@@ -233,7 +239,7 @@ Open https://localhost:8080, user `admin`.
 # Future Improvements
 
 * Alertmanager notification routing (Slack or email) with the receiver secret kept out of git
-* Loki in SimpleScalable mode with object storage (MinIO or S3)
+* Loki in SimpleScalable mode with object storage (S3, or SeaweedFS in-cluster)
 * Grafana Alloy as a DaemonSet with clustering for multi-node clusters
 * Tracing with Grafana Tempo and OpenTelemetry
 * Renovate to open version-bump PRs for the pinned charts
